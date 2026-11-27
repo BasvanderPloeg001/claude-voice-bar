@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# test-hook — assert-style self-check for bin/hook. Run: bin/test-hook
+set -eu
+DIR="$(cd "$(dirname "$0")" && pwd)"
+export VOICEBAR_SPOOL="$(mktemp -d)"
+trap 'rm -rf "$VOICEBAR_SPOOL"' EXIT
+TR="$VOICEBAR_SPOOL/t.jsonl"
+cat > "$TR" <<'J'
+{"type":"assistant","message":{"content":[{"type":"text","text":"Checking the date now."},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"date","description":"Show date"}}]}}
+J
+fail() { echo "FAIL: $*"; exit 1; }
+got() { cat "$VOICEBAR_SPOOL"/*.json | jq -r "$1"; rm -f "$VOICEBAR_SPOOL"/*.json; }
+
+echo "{\"session_id\":\"s\",\"last_assistant_message\":\"All done.\",\"transcript_path\":\"$TR\"}" | "$DIR/hook" stop
+sleep 1.5
+[ "$(got '.kind + "|" + .text')" = "final|All done." ] || fail stop
+
+echo "{\"session_id\":\"s\",\"transcript_path\":\"$TR\"}" | "$DIR/hook" pretool
+sleep 1.5
+[ "$(got '.kind + "|" + .text')" = "intermediate|Checking the date now." ] || fail pretool
+
+echo "{\"session_id\":\"s\",\"transcript_path\":\"$TR\",\"message\":\"x\"}" | "$DIR/hook" permission
+[ "$(got .text)" = "Approve Bash: Show date" ] || fail permission
+
+echo '{"session_id":"s","tool_input":{"command":"ls /nope"},"error":"Exit code 1"}' | "$DIR/hook" bash-error
+[ "$(got .text)" = "Bash failed: ls /nope" ] || fail bash-error
+
+mkdir -p "${TR%.jsonl}/subagents"
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Subagent checking date."}]}}' > "${TR%.jsonl}/subagents/agent-a1.jsonl"
+echo "{\"session_id\":\"s\",\"agent_id\":\"a1\",\"agent_type\":\"Explore\",\"transcript_path\":\"$TR\"}" | "$DIR/hook" pretool
+sleep 1.5
+[ "$(got '.kind + "|" + .agent_id + "|" + .text')" = "intermediate|a1|Subagent checking date." ] || fail subagent-pretool
+
+echo '{"session_id":"s","agent_id":"a1","agent_type":"Explore","last_assistant_message":"Found it."}' | "$DIR/hook" subagent-stop
+sleep 1.5
+[ "$(got '.kind + "|" + .agent_type + "|" + .text')" = "final|Explore|Found it." ] || fail subagent-stop
+
+echo '{"session_id":"s","agent_id":"x","agent_type":"","last_assistant_message":"Session title"}' | "$DIR/hook" subagent-stop
+sleep 1.5
+[ -z "$(ls "$VOICEBAR_SPOOL"/*.json 2>/dev/null)" ] || fail subagent-stop-internal
+
+echo "all hook checks passed"

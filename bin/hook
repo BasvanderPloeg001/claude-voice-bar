@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# hook — Claude Code hook entry point for claude-voice-bar.
+#
+# Usage (stdin = hook payload JSON):
+#   hook pretool | stop | subagent-stop | permission | bash-error
+#
+# Only extracts text and drops a JSON event into ../spool/. The VoiceBar app
+# decides whether and how to speak it. Always exits 0 and returns fast.
+
+set -u
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SPOOL="${VOICEBAR_SPOOL:-$DIR/../spool}"
+MODE="${1:-}"
+INPUT="$(cat)"
+# Taken at hook start: file names sort by when the event happened, not when it was written.
+TS="$(jq -n 'now*1000000|floor')"
+
+# emit <kind> <text> — atomic write so the app never reads a half file.
+emit() {
+    [ -z "$2" ] && return
+    mkdir -p "$SPOOL"
+    local tmp="$SPOOL/.$$.$RANDOM.tmp"
+    # agent_id / agent_type are only present when a subagent triggered the hook.
+    printf '%s' "$INPUT" | jq --arg k "$1" --arg t "$2" --argjson ts "$TS" \
+        '{session_id: (.session_id // "unknown"), agent_id, agent_type, kind: $k, text: $t, ts: ($ts / 1000000)}' > "$tmp" \
+        && mv "$tmp" "$SPOOL/$TS.$$.json"
+}
+
+last_text() {
+    jq -rs '[.[]|select(.type=="assistant")|.message.content[]?|select(.type=="text")|.text]|last//""' "$1" 2>/dev/null
+}
+
+T="$(printf '%s' "$INPUT" | jq -r '.transcript_path // empty' 2>/dev/null)"
+AID="$(printf '%s' "$INPUT" | jq -r '.agent_id // empty' 2>/dev/null)"
+
+case "$MODE" in
+    pretool)
+        # Transcript lags ~1s behind PreToolUse; read it later in the
+        # background so the tool call is never delayed.
+        # Subagent tool calls still carry the main transcript_path; their own
+        # text lives in <session>/subagents/agent-<id>.jsonl.
+        [ -n "$AID" ] && T="${T%.jsonl}/subagents/agent-$AID.jsonl"
+        [ -z "$T" ] && exit 0
+        ( sleep 1; [ -r "$T" ] && emit intermediate "$(last_text "$T")" ) </dev/null >/dev/null 2>&1 &
+        ;;
+    stop)
+        # Transcript isn't flushed yet at Stop; the payload has the real text.
+        TEXT="$(printf '%s' "$INPUT" | jq -r '.last_assistant_message // empty' 2>/dev/null)"
+        [ -z "$TEXT" ] && [ -r "$T" ] && TEXT="$(last_text "$T")"
+        # Same 1s delay as pretool so the last in-between message lands first.
+        ( sleep 1; emit final "$TEXT" ) </dev/null >/dev/null 2>&1 &
+        ;;
+    subagent-stop)
+        # Claude Code's own background helpers also fire SubagentStop, without an agent_type.
+        [ -z "$(printf '%s' "$INPUT" | jq -r '.agent_type // empty' 2>/dev/null)" ] && exit 0
+        TEXT="$(printf '%s' "$INPUT" | jq -r '.last_assistant_message // empty' 2>/dev/null)"
+        ( sleep 1; emit final "$TEXT" ) </dev/null >/dev/null 2>&1 &
+        ;;
+    permission)
+        TEXT=""
+        [ -n "$T" ] && [ -r "$T" ] && TEXT="$(jq -rs '
+            ([.[] | select(.type=="user") | .message.content[]? | select(.type=="tool_result") | .tool_use_id]) as $done
+            | [.[] | select(.type=="assistant") | .message.content[]? | select(.type=="tool_use")]
+            | map(select(.id as $i | ($done | index($i)) | not)) | last
+            | if . == null then empty
+              else .name as $n | .input as $i |
+                if   $n == "Bash" then "Approve Bash: " + ($i.description // (($i.command|tostring)[0:80]))
+                elif ($i.file_path? // null) != null then "Approve " + $n + " on " + ($i.file_path|split("/")|last)
+                elif ($n|startswith("mcp__")) then "Approve " + ($n|sub("^mcp__[^_]+__"; ""))
+                else "Approve " + $n end
+              end' "$T" 2>/dev/null)"
+        [ -z "$TEXT" ] && TEXT="$(printf '%s' "$INPUT" | jq -r '.message // empty' 2>/dev/null)"
+        emit permission "$TEXT"
+        ;;
+    bash-error)
+        # Registered on PostToolUseFailure (failed Bash never reaches PostToolUse).
+        CMD="$(printf '%s' "$INPUT" | jq -r '.tool_input.description // .tool_input.command // empty' 2>/dev/null)"
+        emit bash_error "Bash failed: ${CMD:0:80}"
+        ;;
+esac
+exit 0

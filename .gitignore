@@ -1,0 +1,5 @@
+# Real config holds API keys — never commit it.
+config/config.json
+spool/
+VoiceBar.app/
+voicebar.log
